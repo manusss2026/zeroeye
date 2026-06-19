@@ -331,6 +331,8 @@ def build_module(
                     return False, time.time() - start, f"npm install failed:\n{install_result.stderr}"
             except subprocess.TimeoutExpired:
                 return False, time.time() - start, "npm install TIMEOUT (120s)"
+            except FileNotFoundError as e:
+                return False, 0, f"Command not found: {e}"
 
     if module.name == "engine":
 
@@ -399,7 +401,7 @@ def build_module(
 def clean_module(module: Module, verbose: bool = False) -> bool:
     print(f"  {color('▸', Colors.YELLOW)} Cleaning {module.name}...")
     try:
-        subprocess.run(
+        result = subprocess.run(
             module.clean_cmd,
             cwd=str(module.dir),
             capture_output=not verbose,
@@ -407,9 +409,33 @@ def clean_module(module: Module, verbose: bool = False) -> bool:
             timeout=60,
             env=os.environ.copy(),
         )
-        return True
+        if result.returncode == 0:
+            return True
+
+        print(
+            f"    {color('✗', Colors.RED)} Clean failed for {module.name}: "
+            f"command exited with status {result.returncode}"
+        )
+        if not verbose:
+            output_lines = []
+            if result.stdout and result.stdout.strip():
+                output_lines.append(f"stdout:\n{result.stdout.strip()}")
+            if result.stderr and result.stderr.strip():
+                output_lines.append(f"stderr:\n{result.stderr.strip()}")
+            if output_lines:
+                for line in "\n".join(output_lines).splitlines():
+                    print(f"      {line}")
+            else:
+                print("      No stdout/stderr output captured.")
+        return False
+    except subprocess.TimeoutExpired:
+        print(f"    {color('✗', Colors.RED)} Clean failed for {module.name}: CLEAN TIMEOUT (60s)")
+        return False
+    except FileNotFoundError as e:
+        print(f"    {color('✗', Colors.RED)} Clean failed for {module.name}: Command not found: {e}")
+        return False
     except Exception as e:
-        print(f"    {color('✗', Colors.RED)} Clean failed: {e}")
+        print(f"    {color('✗', Colors.RED)} Clean failed for {module.name}: {e}")
         return False
 
 def verify_binary(module: Module) -> Optional[str]:
@@ -856,8 +882,9 @@ Diagnostic bundle:
 
     if args.clean:
         print(f"\n  {color('Cleaning build artifacts...', Colors.YELLOW)}")
+        clean_ok = True
         for module in selected:
-            clean_module(module, args.verbose)
+            clean_ok = clean_module(module, args.verbose) and clean_ok
 
         diagnostic_artifacts = [ROOT / "build.logd"]
         if DIAGNOSTIC_DIR.exists():
@@ -872,8 +899,11 @@ Diagnostic bundle:
                 else:
                     artifact.unlink()
                 print(f"  {color('▸', Colors.YELLOW)} Removed {artifact.relative_to(ROOT)}")
-        print(f"\n  {color('Clean complete.', Colors.GREEN)}")
-        return 0
+        if clean_ok:
+            print(f"\n  {color('Clean complete.', Colors.GREEN)}")
+            return 0
+        print(f"\n  {color('Clean completed with failures.', Colors.RED)}")
+        return 1
 
     print(f"\n  {color('Checking encryptly diagnostics...', Colors.GRAY)}")
     encryptly_start = time.time()
