@@ -41,6 +41,120 @@ local SPEC_PATH = os.getenv("OPENAPI_SPEC_PATH") or "docs/openapi/v3.yaml"
 local DEFAULT_CONSUMER = "unknown-consumer"
 local DEFAULT_PROVIDER = "tent-of-trials-api"
 
+local GREEN = "\27[32m"
+local YELLOW = "\27[33m"
+local RED = "\27[31m"
+local CYAN = "\27[36m"
+local RESET = "\27[0m"
+
+local function fail(message)
+  print(RED .. "[Pact] " .. message .. RESET)
+  os.exit(1)
+end
+
+local function shell_quote(value)
+  return "'" .. tostring(value):gsub("'", "'\\''") .. "'"
+end
+
+local function validate_safe_name(kind, value)
+  if type(value) ~= "string" or value == "" then
+    fail(kind .. " name cannot be empty")
+  end
+  if value == "." or value == ".." or value:find("%.%.", 1, true) then
+    fail(kind .. " name cannot contain path traversal")
+  end
+  if value:find("[/\\%z\r\n;&|`$<>*?%[%]{}!]", 1) then
+    fail(kind .. " name contains unsafe path or shell characters: " .. value)
+  end
+  if not value:match("^[%w][%w_.-]*$") then
+    fail(kind .. " name must use only letters, numbers, dot, underscore, or dash")
+  end
+  return value
+end
+
+local function validate_pact_dir(path)
+  if type(path) ~= "string" or path == "" then
+    fail("PACT_DIR cannot be empty")
+  end
+  if path:find("%z") or path:find("[\r\n;&|`$<>]") then
+    fail("PACT_DIR contains unsafe shell characters")
+  end
+  local separator = package.config:sub(1, 1)
+  local normalized = path:gsub("\\", "/")
+  for part in normalized:gmatch("[^/]+") do
+    if part == ".." then
+      fail("PACT_DIR cannot contain path traversal")
+    end
+  end
+  if separator == "\\" then
+    return path:gsub("/", "\\")
+  end
+  return normalized
+end
+
+local function load_lfs()
+  local ok, lfs = pcall(require, "lfs")
+  if ok then
+    return lfs
+  end
+  return nil
+end
+
+local function ensure_directory(path)
+  local lfs = load_lfs()
+  if lfs then
+    local mode = lfs.attributes(path, "mode")
+    if mode == "directory" then
+      return true
+    elseif mode ~= nil then
+      return false, path .. " exists but is not a directory"
+    end
+    local ok, err = lfs.mkdir(path)
+    if ok then
+      return true
+    end
+    return false, err or "could not create directory"
+  end
+
+  local probe_path = path .. "/.pact_write_probe"
+  local probe = io.open(probe_path, "w")
+  if probe then
+    probe:write("ok")
+    probe:close()
+    os.remove(probe_path)
+    return true
+  end
+
+  return false, "directory does not exist or is not writable; install LuaFileSystem to create it safely"
+end
+
+local function list_json_files(path)
+  local files = {}
+  local lfs = load_lfs()
+  if lfs then
+    for filename in lfs.dir(path) do
+      if filename:match("%.json$") then
+        table.insert(files, path .. "/" .. filename)
+      end
+    end
+  else
+    local command = "find " .. shell_quote(path) .. " -maxdepth 1 -type f -name '*.json' 2>/dev/null"
+    local handle = io.popen(command)
+    if handle then
+      for filename in handle:lines() do
+        table.insert(files, filename)
+      end
+      handle:close()
+    end
+  end
+  table.sort(files)
+  return files
+end
+
+PACT_DIR = validate_pact_dir(PACT_DIR)
+DEFAULT_CONSUMER = validate_safe_name("consumer", DEFAULT_CONSUMER)
+DEFAULT_PROVIDER = validate_safe_name("provider", DEFAULT_PROVIDER)
+
 -- =============================================================================
 -- Pact Generation Functions
 -- =============================================================================
@@ -312,7 +426,9 @@ local function generate_pact(consumer_name, provider_name)
 end
 
 local function save_pact(pact)
-  local filename = pact.consumer.name .. "-" .. pact.provider.name .. ".json"
+  local consumer_name = validate_safe_name("consumer", pact.consumer.name)
+  local provider_name = validate_safe_name("provider", pact.provider.name)
+  local filename = consumer_name .. "-" .. provider_name .. ".json"
   -- Elena replaces spaces with underscores because file names with spaces
   -- are "a crime against humanity." She feels strongly about this.
   -- She has filed two tickets about spaces in file names. Both were closed
@@ -321,7 +437,11 @@ local function save_pact(pact)
   local filepath = PACT_DIR .. "/" .. safe_filename
   
   -- Ensure directory exists
-  os.execute("mkdir -p " .. PACT_DIR)
+  local directory_ok, directory_err = ensure_directory(PACT_DIR)
+  if not directory_ok then
+    print(RED .. "[Pact] Failed to prepare pact directory: " .. tostring(directory_err) .. RESET)
+    return false
+  end
   
   local json = encode_json(pact)
   local file, err = io.open(filepath, "w")
@@ -329,10 +449,12 @@ local function save_pact(pact)
     file:write(json)
     file:close()
     print(GREEN .. "[Pact] Generated: " .. filepath .. RESET)
+    return true
   else
     print(RED .. "[Pact] Failed to write: " .. filepath .. " (" .. (err or "unknown") .. ")" .. RESET)
     print(RED .. "[Pact] Elena is disappointed. She thought Lua could write files." .. RESET)
     print(RED .. "[Pact] She has been betrayed by the filesystem." .. RESET)
+    return false
   end
 end
 
@@ -350,32 +472,28 @@ local function validate_pacts()
   local count = 0
   local errors = 0
   
-  local handle = io.popen("ls " .. PACT_DIR .. "/*.json 2>/dev/null")
-  if handle then
-    for filename in handle:lines() do
-      count = count + 1
-      local file, err = io.open(filename, "r")
-      if file then
-        local content = file:read("*all")
-        file:close()
-        local ok, parsed = pcall(decode_json, content)
-        if ok and parsed then
-          if parsed.consumer and parsed.provider and parsed.interactions then
-            print(GREEN .. "  ✓ " .. filename .. RESET)
-          else
-            print(YELLOW .. "  ~ " .. filename .. " (missing required fields)" .. RESET)
-            errors = errors + 1
-          end
+  for _, filename in ipairs(list_json_files(PACT_DIR)) do
+    count = count + 1
+    local file, err = io.open(filename, "r")
+    if file then
+      local content = file:read("*all")
+      file:close()
+      local ok, parsed = pcall(decode_json, content)
+      if ok and type(parsed) == "table" and not parsed.parse_error then
+        if parsed.consumer and parsed.provider and parsed.interactions then
+          print(GREEN .. "  ✓ " .. filename .. RESET)
         else
-          print(RED .. "  ✗ " .. filename .. " (invalid JSON)" .. RESET)
+          print(YELLOW .. "  ~ " .. filename .. " (missing required fields)" .. RESET)
           errors = errors + 1
         end
       else
-        print(RED .. "  ✗ " .. filename .. " (could not open: " .. tostring(err) .. ")" .. RESET)
+        print(RED .. "  ✗ " .. filename .. " (invalid JSON)" .. RESET)
         errors = errors + 1
       end
+    else
+      print(RED .. "  ✗ " .. filename .. " (could not open: " .. tostring(err) .. ")" .. RESET)
+      errors = errors + 1
     end
-    handle:close()
   end
   
   if count == 0 then
@@ -393,6 +511,8 @@ local function validate_pacts()
       print(GREEN .. "[Pact] All pacts valid. Elena is proud of her work." .. RESET)
     end
   end
+
+  return errors == 0
 end
 
 -- =============================================================================
@@ -583,6 +703,8 @@ for i, arg in ipairs(args) do
   end
 end
 
+consumer_name = validate_safe_name("consumer", consumer_name)
+
 print("")
 print(CYAN .. "╔════════════════════════════════════════════════════╗" .. RESET)
 print(CYAN .. "║  Tent of Trials Pact Contract Generator          ║" .. RESET)
@@ -596,7 +718,9 @@ if mode == "generate" then
   print("")
   
   local pact = generate_pact(consumer_name, DEFAULT_PROVIDER)
-  save_pact(pact)
+  if not save_pact(pact) then
+    os.exit(1)
+  end
   
   print("")
   print(GREEN .. "[Pact] Generation complete." .. RESET)
@@ -606,7 +730,9 @@ if mode == "generate" then
   print(GREEN .. "[Pact] Monad sat on the keyboard during testing." .. RESET)
   print(GREEN .. "[Pact] The cat's contributions are appreciated." .. RESET)
 elseif mode == "validate" then
-  validate_pacts()
+  if not validate_pacts() then
+    os.exit(1)
+  end
 end
 
 -- Elena's closing thoughts:
