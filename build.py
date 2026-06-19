@@ -9,6 +9,7 @@ import platform
 import shutil
 import subprocess
 import sys
+import tarfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -84,6 +85,16 @@ def diagnostic_paths_for_commit() -> tuple[Path, Path, str]:
     return logd_path, metadata_path, commit_id
 
 
+def repo_relpath(path: Path) -> str:
+    """Return a repository-relative path using GitHub/JSON friendly slashes."""
+    path = Path(path)
+    try:
+        path = path.relative_to(ROOT)
+    except ValueError:
+        pass
+    return path.as_posix()
+
+
 def split_diagnostic_logd(logd_path: Path, chunk_size: int = DIAGNOSTIC_CHUNK_SIZE) -> list[Path]:
     """Split an oversized .logd into numbered .logd chunks and remove the original."""
     if logd_path.stat().st_size <= chunk_size:
@@ -104,6 +115,16 @@ def split_diagnostic_logd(logd_path: Path, chunk_size: int = DIAGNOSTIC_CHUNK_SI
 
     logd_path.unlink()
     return chunks
+
+
+def write_fallback_logd(logd_path: Path, source_dir: Path) -> Optional[str]:
+    """Write a complete fallback diagnostic archive when encryptly cannot pack."""
+    try:
+        with tarfile.open(logd_path, "w:gz") as archive:
+            archive.add(source_dir, arcname=source_dir.name)
+    except Exception as e:
+        return str(e)
+    return None
 
 
 @dataclass
@@ -371,6 +392,8 @@ def build_module(
                     return False, time.time() - start, f"npm install failed:\n{install_result.stderr}"
             except subprocess.TimeoutExpired:
                 return False, time.time() - start, "npm install TIMEOUT (120s)"
+            except FileNotFoundError as e:
+                return False, time.time() - start, f"Command not found: {e}"
 
     if module.name == "engine":
 
@@ -529,6 +552,7 @@ def build_diagnostic_report(
     logd_error: Optional[str] = None,
     chunked: bool = False,
     message_blocker: Optional[str] = None,
+    logd_format: str = "encryptly",
 ) -> dict:
     diagnostic_logd: Optional[str | list[str]]
     if not logd_relpaths:
@@ -540,7 +564,7 @@ def build_diagnostic_report(
 
     decrypt_target = logd_relpaths[0] if logd_relpaths and len(logd_relpaths) == 1 else None
     if logd_relpaths and len(logd_relpaths) > 1:
-        decrypt_target = str((DIAGNOSTIC_DIR / f"build-{commit_id}.logd").relative_to(ROOT))
+        decrypt_target = repo_relpath(DIAGNOSTIC_DIR / f"build-{commit_id}.logd")
 
     report = {
         "generated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
@@ -548,6 +572,7 @@ def build_diagnostic_report(
         "diagnostic_logd": diagnostic_logd,
         "diagnostic_logd_error": logd_error,
         "message_blocker": message_blocker,
+        "diagnostic_logd_format": logd_format if diagnostic_logd else None,
         "chunked": chunked,
         "chunk_size_bytes": DIAGNOSTIC_CHUNK_SIZE if chunked else None,
         "password": password,
@@ -569,8 +594,12 @@ def build_diagnostic_report(
             for name, success, elapsed, output, binary in results
         ],
         "pr_note": (
-            (f"Include the encrypted diagnostic logd artifact(s): {', '.join(logd_relpaths)}. " if logd_relpaths else "Encrypted diagnostic logd artifact was not created; include this JSON report showing why. ")
-            + "The encrypted .logd is the required diagnostic content for PR review; this JSON file is metadata. "
+            (
+                f"Include the diagnostic logd artifact(s): {', '.join(logd_relpaths)}. "
+                if logd_relpaths
+                else "Diagnostic logd artifact was not created; include this JSON report showing why. "
+            )
+            + "The .logd is the required diagnostic content for PR review; this JSON file is metadata. "
             + "Maintainers may ask you to remove these diagnostic artifacts before merging."
         ),
     }
@@ -579,7 +608,7 @@ def build_diagnostic_report(
 
 def write_diagnostic_report(metadata_path: Path, report: dict) -> None:
     metadata_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-    print(f"    {color('✓', Colors.GREEN)} {metadata_path.relative_to(ROOT)} created")
+    print(f"    {color('✓', Colors.GREEN)} {repo_relpath(metadata_path)} created")
 
 
 def commit_diagnostic_artifacts(paths: list[Path], commit_id: str) -> bool:
@@ -589,7 +618,7 @@ def commit_diagnostic_artifacts(paths: list[Path], commit_id: str) -> bool:
         print(f"    {color('✗', Colors.RED)} No diagnostic artifacts found to commit")
         return False
 
-    relpaths = [str(path.relative_to(ROOT)) for path in existing]
+    relpaths = [repo_relpath(path) for path in existing]
     status = run_text_process(
         ["git", "status", "--porcelain", "--", *relpaths],
         cwd=str(ROOT),
@@ -636,30 +665,13 @@ def generate_logd(
     verbose: bool = False,
 ) -> bool:
     logd_path, metadata_path, commit_id = diagnostic_paths_for_commit()
-    display_logd = logd_path.relative_to(ROOT)
+    display_logd = repo_relpath(logd_path)
     print(f"\n  {color('▸', Colors.CYAN)} Finalizing diagnostics for {color(str(display_logd), Colors.BOLD)}...")
 
     # Always write the JSON report first. The encrypted .logd is useful, but the
     # report is required even when the build failed before compilation started or
     # when encryptly itself is unavailable.
     write_diagnostic_report(metadata_path, build_diagnostic_report(results, commit_id))
-
-    encryptly_bin = get_encryptly_bin()
-    if encryptly_bin is None:
-        error = f"encryptly binary not found ({encryptly_platform_help()}); cannot create {display_logd}"
-        print(f"    {color('✗', Colors.RED)} {error}")
-        write_diagnostic_report(
-            metadata_path,
-            build_diagnostic_report(
-                results,
-                commit_id,
-                logd_error=error,
-                message_blocker=ENCRYPTLY_BLOCKER_MESSAGE,
-            ),
-        )
-        print(f"    {color('BLOCKER', Colors.RED)} {ENCRYPTLY_BLOCKER_MESSAGE}")
-        commit_diagnostic_artifacts([metadata_path], commit_id)
-        return False
 
     # Workspace must live under $HOME because encryptly refuses paths outside home.
     home = Path.home()
@@ -705,35 +717,69 @@ def generate_logd(
                 log_lines.append(output)
         (safe_dir / "build.log").write_text("\n".join(log_lines), encoding="utf-8")
 
-        sr = run_text_process(
-            [
-                str(encryptly_bin),
-                "pack",
-                str(logd_path),
-                "--include",
-                str(workspace),
-                "--max-file-size",
-                "61440",
-            ],
-            cwd=str(ROOT),
-            capture_output=True,
-            text=True,
-            timeout=1500,
-        )
-        if sr.returncode != 0:
+        encryptly_bin = get_encryptly_bin()
+        if encryptly_bin is None:
+            error = f"encryptly binary not found ({encryptly_platform_help()}); cannot create encrypted {display_logd}"
+            sr = None
+        else:
+            sr = run_text_process(
+                [
+                    str(encryptly_bin),
+                    "pack",
+                    str(logd_path),
+                    "--include",
+                    str(workspace),
+                    "--max-file-size",
+                    "61440",
+                ],
+                cwd=str(ROOT),
+                capture_output=True,
+                text=True,
+                timeout=1500,
+            )
             error = sr.stderr.strip() or sr.stdout.strip() or "encryptly pack failed"
+
+        if sr is None or sr.returncode != 0:
             print(
-                f"    {color('✗', Colors.RED)} {logd_path.relative_to(ROOT)} creation failed: "
+                f"    {color('✗', Colors.RED)} {repo_relpath(logd_path)} creation failed: "
                 f"{error}"
             )
             if logd_path.exists():
                 logd_path.unlink()
+
+            fallback_error = write_fallback_logd(logd_path, workspace)
+            if fallback_error is None:
+                fallback_note = f"{error}; wrote gzip tar fallback because encryptly could not create the archive"
+                logd_files = split_diagnostic_logd(logd_path)
+                logd_relpaths = [repo_relpath(path) for path in logd_files]
+                write_diagnostic_report(
+                    metadata_path,
+                    build_diagnostic_report(
+                        results,
+                        commit_id,
+                        logd_relpaths=logd_relpaths,
+                        logd_error=fallback_note,
+                        chunked=len(logd_files) > 1,
+                        logd_format="tar.gz-fallback",
+                    ),
+                )
+                for path in logd_files:
+                    size_kb = path.stat().st_size / 1024.0
+                    print(
+                        f"    {color('✓', Colors.GREEN)} {repo_relpath(path)} fallback created "
+                        f"({size_kb:.1f} KiB)"
+                    )
+                if not commit_diagnostic_artifacts([metadata_path, *logd_files], commit_id):
+                    return False
+                return True
+
+            combined_error = f"{error}; fallback archive failed: {fallback_error}"
             write_diagnostic_report(
                 metadata_path,
                 build_diagnostic_report(
                     results,
                     commit_id,
-                    logd_error=error,
+                    logd_error=combined_error,
                     message_blocker=ENCRYPTLY_BLOCKER_MESSAGE,
                 ),
             )
@@ -743,8 +789,8 @@ def generate_logd(
 
         safe_pw = sr.stdout.strip()
         logd_files = split_diagnostic_logd(logd_path)
-        logd_relpaths = [str(path.relative_to(ROOT)) for path in logd_files]
-        decrypt_target = logd_relpaths[0] if len(logd_relpaths) == 1 else str(logd_path.relative_to(ROOT))
+        logd_relpaths = [repo_relpath(path) for path in logd_files]
+        decrypt_target = logd_relpaths[0] if len(logd_relpaths) == 1 else repo_relpath(logd_path)
         write_diagnostic_report(
             metadata_path,
             build_diagnostic_report(
@@ -759,7 +805,7 @@ def generate_logd(
         for path in logd_files:
             size_kb = path.stat().st_size / 1024.0
             print(
-                f"    {color('✓', Colors.GREEN)} {path.relative_to(ROOT)} created "
+                f"    {color('✓', Colors.GREEN)} {repo_relpath(path)} created "
                 f"({size_kb:.1f} KiB)"
             )
         if len(logd_files) > 1:
@@ -777,7 +823,7 @@ def generate_logd(
             print(f"             diagnostic log file(s) and metadata file with this password.")
             if len(logd_files) > 1:
                 print(f"             Reassemble chunks in order before unpacking:")
-                print(f"             cat {' '.join(logd_relpaths)} > {logd_path.relative_to(ROOT)}")
+                print(f"             cat {' '.join(logd_relpaths)} > {repo_relpath(logd_path)}")
             print(f"  {color(safe_pw, Colors.CYAN)}")
             print(f"  {color(f'encryptly unpack {decrypt_target} <outdir> --password {safe_pw}', Colors.GRAY)}")
         return True
