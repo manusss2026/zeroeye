@@ -187,6 +187,26 @@ Unscheduled maintenance requires:
 2. 48-hour notice to stakeholders
 3. Documented rollback plan
 
+### Deployment Dry Run
+
+Preview a deployment without opening network connections or writing remote
+state:
+
+```bash
+python3 tools/deploy.py --env staging --service backend --tag review-123 --dry-run
+```
+
+Dry-run output lists each command, target, file, and environment variable name
+that the legacy deployment path would use. Values for environment names
+containing `TOKEN`, `SECRET`, `KEY`, or `PASSWORD` are redacted in the plan.
+The final summary reports how many actions would have run.
+
+Rollback plans are supported as well:
+
+```bash
+python3 tools/deploy.py --env production --service backend --rollback --version v3.1.0 --dry-run
+```
+
 ### Common Database Tasks
 
 Vacuum analyze:

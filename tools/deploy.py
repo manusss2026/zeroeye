@@ -27,6 +27,7 @@ Usage:
 import argparse
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -110,6 +111,7 @@ ENVIRONMENTS = {
 }
 
 ROLLBACK_VERSIONS: Dict[str, List[str]] = {}
+SENSITIVE_ENV_MARKERS = ("TOKEN", "SECRET", "KEY", "PASSWORD")
 
 
 def load_deployment_history(env: str) -> List[Dict]:
@@ -123,6 +125,188 @@ def load_deployment_history(env: str) -> List[Dict]:
 def save_deployment_history(env: str, history: List[Dict]):
     with open(f".deploy_history_{env}.json", "w") as f:
         json.dump(history, f, indent=2)
+
+
+# ---------------------------------------------------------------------------
+# DRY-RUN PLANNING
+# ---------------------------------------------------------------------------
+
+class DryRunPlan:
+    def __init__(self) -> None:
+        self.actions: List[Dict] = []
+
+    def add(self, title: str, command: Optional[List[str]] = None,
+            target: Optional[str] = None, files: Optional[List[str]] = None,
+            env_vars: Optional[List[str]] = None) -> None:
+        self.actions.append({
+            "title": title,
+            "command": command,
+            "target": target,
+            "files": files or [],
+            "env_vars": sorted(set(env_vars or [])),
+        })
+
+
+def format_command(command: List[str]) -> str:
+    return " ".join(shlex.quote(str(part)) for part in command)
+
+
+def format_env_value(name: str) -> str:
+    value = os.environ.get(name)
+    if value is None:
+        return f"{name}=<unset>"
+    if any(marker in name.upper() for marker in SENSITIVE_ENV_MARKERS):
+        return f"{name}=***REDACTED***"
+    return f"{name}=<set>"
+
+
+def add_deployment_actions(plan: DryRunPlan, service: str, env: str, tag: str,
+                           skip_build: bool = False, skip_test: bool = False,
+                           skip_health: bool = False,
+                           record_history: bool = True) -> None:
+    env_config = ENVIRONMENTS[env]
+    service_config = SERVICES[service]
+    namespace = env_config["namespace"]
+    kube_context = env_config["kube_context"]
+    replicas = service_config["replicas"].get(env, 1)
+    local_image = f"tent/{service}:{tag}"
+    remote_image = f"registry.example.com/tent/{service}:{tag}"
+    manifest_file = f"deploy/k8s/{service}.yaml"
+
+    if not skip_build:
+        plan.add(
+            f"Build {service}",
+            command=["sh", "-c", service_config["build_command"]],
+            target=f"{service} build output {service_config['build_path']}",
+            files=[service_config["build_path"]],
+            env_vars=["PATH", "SHELL"],
+        )
+
+    if not skip_test:
+        plan.add(
+            f"Test {service}",
+            command=["sh", "-c", service_config["test_command"]],
+            target=f"{service} test suite",
+            env_vars=["PATH", "SHELL"],
+        )
+
+    plan.add(
+        f"Build Docker image for {service}",
+        command=["docker", "build", "-t", local_image, "-f", service_config["dockerfile"], "."],
+        target=local_image,
+        files=[service_config["dockerfile"], service_config["build_path"]],
+        env_vars=["PATH", "DOCKER_CONFIG", "REGISTRY_TOKEN"],
+    )
+    plan.add(
+        f"Tag Docker image for {service}",
+        command=["docker", "tag", local_image, remote_image],
+        target=remote_image,
+        env_vars=["PATH", "DOCKER_CONFIG", "REGISTRY_TOKEN"],
+    )
+    plan.add(
+        f"Push Docker image for {service}",
+        command=["docker", "push", remote_image],
+        target=remote_image,
+        env_vars=["PATH", "DOCKER_CONFIG", "REGISTRY_TOKEN"],
+    )
+    plan.add(
+        f"Apply Kubernetes manifest for {service}",
+        command=["kubectl", "apply", "-f", manifest_file, "-n", namespace, "--context", kube_context],
+        target=f"{kube_context}/{namespace}",
+        files=[manifest_file],
+        env_vars=["PATH", "KUBECONFIG"],
+    )
+    plan.add(
+        f"Update Kubernetes image for {service}",
+        command=[
+            "kubectl", "set", "image",
+            f"deployment/{service_config['name']}",
+            f"{service}={remote_image}",
+            "-n", namespace,
+            "--context", kube_context,
+        ],
+        target=f"deployment/{service_config['name']}",
+        env_vars=["PATH", "KUBECONFIG"],
+    )
+    plan.add(
+        f"Scale Kubernetes deployment for {service}",
+        command=[
+            "kubectl", "scale",
+            f"deployment/{service_config['name']}",
+            f"--replicas={replicas}",
+            "-n", namespace,
+            "--context", kube_context,
+        ],
+        target=f"deployment/{service_config['name']} replicas={replicas}",
+        env_vars=["PATH", "KUBECONFIG"],
+    )
+    plan.add(
+        f"Wait for rollout of {service}",
+        command=[
+            "kubectl", "rollout", "status",
+            f"deployment/{service_config['name']}",
+            "-n", namespace,
+            "--context", kube_context,
+            "--timeout=300s",
+        ],
+        target=f"deployment/{service_config['name']}",
+        env_vars=["PATH", "KUBECONFIG"],
+    )
+
+    if not skip_health:
+        health_url = f"http://{env_config['host']}:{service_config['port']}{service_config['health_endpoint']}"
+        plan.add(
+            f"Check health for {service}",
+            command=["curl", "-s", "-o", "/dev/null", "-w", "%{http_code}", health_url],
+            target=health_url,
+            env_vars=["PATH"],
+        )
+
+    if record_history:
+        plan.add(
+            f"Record deployment history for {service}",
+            target=f".deploy_history_{env}.json",
+            files=[f".deploy_history_{env}.json"],
+            env_vars=["USER"],
+        )
+
+
+def build_dry_run_plan(services: List[str], env: str, tag: str,
+                       skip_build: bool = False, skip_test: bool = False,
+                       skip_health: bool = False, rollback_version: Optional[str] = None) -> DryRunPlan:
+    plan = DryRunPlan()
+    for service in services:
+        add_deployment_actions(
+            plan,
+            service,
+            env,
+            rollback_version or tag,
+            skip_build=skip_build or rollback_version is not None,
+            skip_test=skip_test or rollback_version is not None,
+            skip_health=skip_health,
+            record_history=rollback_version is None,
+        )
+    return plan
+
+
+def print_dry_run_plan(plan: DryRunPlan, env: str, mode: str) -> None:
+    print(f"DRY-RUN {mode} plan for {env}")
+    print("No commands will be executed, no network connections will be opened, and no remote state will be written.")
+    for index, action in enumerate(plan.actions, start=1):
+        print(f"\n[DRY-RUN {index}] {action['title']}")
+        if action["command"]:
+            print(f"  command: {format_command(action['command'])}")
+        if action["target"]:
+            print(f"  target: {action['target']}")
+        if action["files"]:
+            print("  files:")
+            for file_name in action["files"]:
+                print(f"    - {file_name}")
+        if action["env_vars"]:
+            print("  environment:")
+            for name in action["env_vars"]:
+                print(f"    - {format_env_value(name)}")
+    print(f"\nDRY-RUN SUMMARY: {len(plan.actions)} actions would have run")
 
 
 # ---------------------------------------------------------------------------
@@ -404,7 +588,10 @@ def main():
             return 1
 
         if args.dry_run:
-            print(f"Would rollback {args.service} in {args.env} to {args.version}")
+            plan = build_dry_run_plan([args.service], args.env, args.tag,
+                                      skip_health=args.skip_health,
+                                      rollback_version=args.version)
+            print_dry_run_plan(plan, args.env, "rollback")
             return 0
 
         success = rollback_service(args.service, args.env, args.version)
@@ -413,10 +600,10 @@ def main():
     services = list(SERVICES.keys()) if args.service == "all" else [args.service]
 
     if args.dry_run:
-        print(f"Would deploy to {args.env}:")
-        for s in services:
-            print(f"  {s}: tag={args.tag}, build={not args.skip_build}, "
-                  f"test={not args.skip_test}")
+        plan = build_dry_run_plan(services, args.env, args.tag,
+                                  args.skip_build, args.skip_test,
+                                  args.skip_health)
+        print_dry_run_plan(plan, args.env, "deployment")
         return 0
 
     all_successful = True
