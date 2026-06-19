@@ -1,0 +1,88 @@
+{
+  "generated_at": "2026-06-19T05:09:39.297463+00:00",
+  "commit": "1eabb7a9",
+  "diagnostic_logd": "diagnostic/build-1eabb7a9.logd",
+  "diagnostic_logd_error": null,
+  "message_blocker": null,
+  "diagnostic_logd_format": "encryptly",
+  "chunked": false,
+  "chunk_size_bytes": null,
+  "password": "a26ad8358c23d275d58f",
+  "decrypt_command": "encryptly unpack diagnostic/build-1eabb7a9.logd <outdir> --password a26ad8358c23d275d58f",
+  "total_modules": 10,
+  "passed": 2,
+  "failed": 8,
+  "modules": [
+    {
+      "name": "backend",
+      "status": "FAIL",
+      "elapsed_seconds": 0,
+      "artifact": null,
+      "output": "Command not found: [WinError 2] \u7cfb\u7edf\u627e\u4e0d\u5230\u6307\u5b9a\u7684\u6587\u4ef6\u3002"
+    },
+    {
+      "name": "frontend",
+      "status": "FAIL",
+      "elapsed_seconds": 0.001,
+      "artifact": null,
+      "output": "Command not found: [WinError 2] \u7cfb\u7edf\u627e\u4e0d\u5230\u6307\u5b9a\u7684\u6587\u4ef6\u3002"
+    },
+    {
+      "name": "market",
+      "status": "PASS",
+      "elapsed_seconds": 16.006,
+      "artifact": "D:\\harmes\\work\\zeroeye-pr50\\market\\market",
+      "output": "go: downloading go.uber.org/zap v1.27.0\ngo: downloading github.com/gorilla/websocket v1.5.3\ngo: downloading go.uber.org/multierr v1.10.0"
+    },
+    {
+      "name": "frailbox",
+      "status": "FAIL",
+      "elapsed_seconds": 0,
+      "artifact": null,
+      "output": "Command not found: [WinError 2] \u7cfb\u7edf\u627e\u4e0d\u5230\u6307\u5b9a\u7684\u6587\u4ef6\u3002"
+    },
+    {
+      "name": "engine",
+      "status": "FAIL",
+      "elapsed_seconds": 0,
+      "artifact": null,
+      "output": "Command not found: [WinError 2] \u7cfb\u7edf\u627e\u4e0d\u5230\u6307\u5b9a\u7684\u6587\u4ef6\u3002"
+    },
+    {
+      "name": "compliance",
+      "status": "PASS",
+      "elapsed_seconds": 0.706,
+      "artifact": "D:\\harmes\\work\\zeroeye-pr50\\compliance\\build",
+      "output": "\u05e2: ComplianceAuditor.java\u02b9\ufffd\u00fb\udaa3\udcb8\ufffd\ufffd\ufffd\ufffd\u0479\ufffd\u02b1\ufffd\ufffd API\ufffd\ufffd\n\u05e2: \ufffd\u0439\ufffd\ufffd\ufffd\u03f8\ufffd\ufffd\u03e2, \ufffd\ufffd\u02b9\ufffd\ufffd -Xlint:deprecation \ufffd\ufffd\ufffd\u00b1\ufffd\ufffd\ub863"
+    },
+    {
+      "name": "v2-market-stream",
+      "status": "FAIL",
+      "elapsed_seconds": 0,
+      "artifact": null,
+      "output": "Command not found: [WinError 2] \u7cfb\u7edf\u627e\u4e0d\u5230\u6307\u5b9a\u7684\u6587\u4ef6\u3002"
+    },
+    {
+      "name": "nfc-scanner",
+      "status": "FAIL",
+      "elapsed_seconds": 0,
+      "artifact": null,
+      "output": "Command not found: [WinError 2] \u7cfb\u7edf\u627e\u4e0d\u5230\u6307\u5b9a\u7684\u6587\u4ef6\u3002"
+    },
+    {
+      "name": "openapi-haskell",
+      "status": "FAIL",
+      "elapsed_seconds": 0,
+      "artifact": null,
+      "output": "Command not found: [WinError 2] \u7cfb\u7edf\u627e\u4e0d\u5230\u6307\u5b9a\u7684\u6587\u4ef6\u3002"
+    },
+    {
+      "name": "openapi-tools",
+      "status": "FAIL",
+      "elapsed_seconds": 0,
+      "artifact": null,
+      "output": "Command not found: [WinError 2] \u7cfb\u7edf\u627e\u4e0d\u5230\u6307\u5b9a\u7684\u6587\u4ef6\u3002"
+    }
+  ],
+  "pr_note": "Include the diagnostic logd artifact(s): diagnostic/build-1eabb7a9.logd. The .logd is the required diagnostic content for PR review; this JSON file is metadata. Maintainers may ask you to remove these diagnostic artifacts before merging."
+}
